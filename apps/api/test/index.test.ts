@@ -167,7 +167,9 @@ describe("API startup lifecycle", () => {
       await startup;
     }
 
-    expect(fixture.recoverRunningTurns).toHaveBeenCalledOnce();
+    expect(fixture.recoverRunningTurns).toHaveBeenCalledExactlyOnceWith({
+      isolateTurnFailures: true,
+    });
     expect(fixture.startPublicKnowledge).toHaveBeenCalledOnce();
     expect(fixture.startKnowledgeRuntime.mock.invocationCallOrder[0]).toBeLessThan(fixture.startPublicKnowledge.mock.invocationCallOrder[0]!);
     expect(fixture.recoverRunningTurns.mock.invocationCallOrder[0]).toBeLessThan(fixture.startPublicKnowledge.mock.invocationCallOrder[0]!);
@@ -217,7 +219,9 @@ describe("API startup lifecycle", () => {
     expect(fixture.startClawHubScheduler).toHaveBeenCalledOnce();
     expect(fixture.startFeishuRuntime).toHaveBeenCalledOnce();
     expect(fixture.startWeixinRuntime).toHaveBeenCalledOnce();
-    expect(fixture.recoverRunningTurns).toHaveBeenCalledOnce();
+    expect(fixture.recoverRunningTurns).toHaveBeenCalledExactlyOnceWith({
+      isolateTurnFailures: true,
+    });
     expect(
       fixture.startKnowledgeGovernance.mock.invocationCallOrder[0],
     ).toBeLessThan(fixture.startKnowledgeRuntime.mock.invocationCallOrder[0]!);

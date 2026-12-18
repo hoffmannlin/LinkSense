@@ -27,6 +27,7 @@ import {
   runnerTextDeltaBatchKey,
   isRunnerTextDeltaEvent,
   runnerCodexErrorMessageSchema,
+  RUNNER_TURN_INTERRUPT_NOT_ACTIVE,
   threadGoalStatusSchema,
   type RunnerHarnessTurnEvent,
   type RunnerHeartbeat,
@@ -135,6 +136,8 @@ const AUTOMATION_EMPTY_RESULT = "AUTOMATION_EMPTY_RESULT";
 const PLAN_OUTPUT_MISSING = "PLAN_OUTPUT_MISSING";
 const SHARED_RECOVERY_OBSERVATION_TIMEOUT_MILLISECONDS = 5_000;
 const SHARED_RECOVERY_OBSERVATION_POLL_MILLISECONDS = 100;
+const ORPHANED_RUNNING_TURN_MIN_AGE_MILLISECONDS = 15 * 60 * 1000;
+const RUNNING_TURN_ORPHANED = "RUNNING_TURN_ORPHANED";
 const recoveryRuntimeGenerationSchema = z.uuid();
 const processExitRecoveryInputSchema = z.strictObject({
   conversationId: z.uuid(),
@@ -2653,17 +2656,144 @@ export class ConversationEventService {
     return { accepted: true, event: projectedEvent };
   }
 
+  private async closeOrphanedRunningTurn(
+    conversationId: string,
+    turn: {
+      id: string;
+      codexThreadId: string;
+      codexTurnId: string;
+      submittedBy: string;
+      startedAt: Date;
+      interruptRequestedAt: Date | null;
+      idempotencyKey: string | null;
+      taskKind: string;
+      capabilityGeneration: string;
+    },
+  ): Promise<ProcessExitRecoveryResult | null> {
+    // A failed state read alone is not proof of an orphan. Require both a
+    // conservative age guard and an explicit not-active interrupt result.
+    if (
+      !(turn.startedAt instanceof Date) ||
+      Date.now() - turn.startedAt.getTime() <
+        ORPHANED_RUNNING_TURN_MIN_AGE_MILLISECONDS
+    ) {
+      return null;
+    }
+    const interruption = await this.conversations
+      .runnerForRecovery()
+      .interrupt(conversationId, turn.submittedBy, turn.codexTurnId)
+      .catch(() => null);
+    if (interruption?.code !== RUNNER_TURN_INTERRUPT_NOT_ACTIVE) return null;
+
+    const failureMessage =
+      "The native turn was not active during process-exit recovery.";
+    const terminal = await this.prisma.$transaction(async (tx) => {
+      if (
+        !(await this.lockActiveConversationBranch(
+          tx,
+          conversationId,
+          turn.codexThreadId,
+        ))
+      ) {
+        return null;
+      }
+      const persisted = await this.persistTerminalTurn(
+        tx,
+        conversationId,
+        turn,
+        "failed",
+        {
+          failureCode: RUNNING_TURN_ORPHANED,
+          settleCodexInteractions: true,
+        },
+      );
+      if (!persisted.becameTerminal) return false;
+      const terminalAt = new Date();
+      await tx.conversationTurnAttempt.updateMany({
+        where: {
+          codexTurnId: turn.codexTurnId,
+          status: { in: ["pending", "running"] },
+        },
+        data: {
+          status: "failed",
+          completedAt: terminalAt,
+          errorCode: RUNNING_TURN_ORPHANED,
+          errorMessage: failureMessage,
+        },
+      });
+      if (turn.taskKind === "goal") {
+        await tx.conversationGoal.updateMany({
+          where: { conversationId, activeTurnId: turn.id },
+          data: { activeTurnId: null },
+        });
+      }
+      const sequenceNo = await nextConversationEventSequence(
+        tx,
+        conversationId,
+      );
+      const payload = {
+        schema_version: 1 as const,
+        turn_id: turn.id,
+        turn_status: "failed" as const,
+        conversation_execution_status: "failed" as const,
+      };
+      const event = await tx.conversationEvent.create({
+        data: {
+          id: randomUUID(),
+          conversationId,
+          turnId: turn.id,
+          sequenceNo,
+          eventType: "conversation.status.changed",
+          visibility: "user_visible",
+          payloadJson: payload,
+          sseEventId: `${conversationId}:${sequenceNo}`,
+        },
+      });
+      await tx.auditLog.create({
+        data: {
+          actorId: null,
+          action: "codex_thread_orphaned_turn_closed",
+          targetType: "conversation_turn",
+          targetId: turn.id,
+          result: "success",
+          metadataJson: {
+            conversation_id: conversationId,
+            reason_code: RUNNING_TURN_ORPHANED,
+          },
+        },
+      });
+      return { event, payload };
+    });
+    if (terminal === null) return null;
+    if (terminal === false) return { outcome: "succeeded" };
+
+    await this.redis.publishConversationEvent(
+      conversationId,
+      projectEvent(terminal.event, terminal.payload),
+    );
+    await this.confirmTerminalRecovery(conversationId, turn);
+    await this.runTerminalPostActions(
+      conversationId,
+      turn.id,
+      turn.submittedBy,
+    );
+    return { outcome: "succeeded" };
+  }
+
   async reconcileAfterProcessExit(
     rawInput: { conversationId: string; projectionTurnId: string; capabilityGeneration: string },
   ): Promise<ProcessExitRecoveryResult> {
     const conversationId = rawInput.conversationId;
     let codexRecovery = true;
+    let running: ConversationTurn | null = null;
+    let nativeReconcileStarted = false;
+    let nativeReconcileSucceeded = false;
     try {
       const input = processExitRecoveryInputSchema.parse(rawInput);
       const conversation = await this.prisma.conversation.findUnique({
         where: { id: conversationId },
       });
-      const running = await this.prisma.conversationTurn.findUnique({
+      running = await this.prisma.conversationTurn.findUnique({
         where: { id: input.projectionTurnId },
       });
       if (
@@ -2747,6 +2877,7 @@ export class ConversationEventService {
       if (!conversation.codexThreadId || !running.codexThreadId || !running.codexTurnId || running.status !== "running") {
         throw new AppError("RUNNER_UNAVAILABLE");
       }
+      const codexTurnId = running.codexTurnId;
       const recoveryRuntime = await this.conversations.resolveRecoveryRuntime(
         conversation.ownerId,
         {
@@ -2762,6 +2893,7 @@ export class ConversationEventService {
         },
         { includeModelTransitionSource: true },
       );
+      nativeReconcileStarted = true;
       const result = await this.conversations.runnerForRecovery().reconcile({
         conversationId,
         ownerId: conversation.ownerId,
@@ -2790,6 +2922,7 @@ export class ConversationEventService {
         reasoningEffort: recoveryRuntime.modelRuntime.reasoningEffort,
         modelProvider: recoveryRuntime.modelRuntime.provider,
       });
+      nativeReconcileSucceeded = true;
       const recoveredGoalStatus =
         running.taskKind === "goal"
           ? await this.reconcileRecoveredGoalProjection({
@@ -2804,7 +2937,7 @@ export class ConversationEventService {
       const turns = Array.isArray(thread.turns) ? thread.turns : [];
       const projectedTurns = turns.map(asObject);
       const nativeTurn =
-        projectedTurns.find((turn) => turn.id === running.codexTurnId) ??
+        projectedTurns.find((turn) => turn.id === codexTurnId) ??
         (running.taskKind === "goal"
           ? [...projectedTurns]
               .reverse()
@@ -2882,7 +3015,31 @@ export class ConversationEventService {
       }
       throw new AppError("RUNNER_UNAVAILABLE");
     } catch (error) {
-      const reasonCode = runningTurnRecoveryFailureReason(error);
+      let failure = error;
+      if (
+        codexRecovery &&
+        nativeReconcileStarted &&
+        !nativeReconcileSucceeded &&
+        running?.codexThreadId &&
+        running.codexTurnId &&
+        runningTurnRecoveryFailureReason(error) ===
+          "RUNNING_TURN_RECOVERY_RUNNER_UNAVAILABLE"
+      ) {
+        try {
+          const orphaned = await this.closeOrphanedRunningTurn(
+            conversationId,
+            {
+              ...running,
+              codexThreadId: running.codexThreadId,
+              codexTurnId: running.codexTurnId,
+            },
+          );
+          if (orphaned) return orphaned;
+        } catch (orphanError) {
+          failure = orphanError;
+        }
+      }
+      const reasonCode = runningTurnRecoveryFailureReason(failure);
       await this.prisma.auditLog.create({
         data: {
           actorId: null,
@@ -2933,11 +3090,12 @@ export class ConversationEventService {
   }
 
   recoverRunningTurns(
-    options: { requireObserved?: boolean } = {},
+    options: { requireObserved?: boolean; isolateTurnFailures?: boolean } = {},
   ): Promise<void> {
     if (this.recoveryInFlight) return this.recoveryInFlight;
     const inFlight = this.runRunningTurnRecoveryCycle(
       options.requireObserved ?? true,
+      options.isolateTurnFailures ?? false,
     );
     this.recoveryInFlight = inFlight;
     const clear = () => {
@@ -2949,6 +3107,7 @@ export class ConversationEventService {
 
   private async runRunningTurnRecoveryCycle(
     requireObserved: boolean,
+    isolateTurnFailures: boolean,
   ): Promise<void> {
     const attemptedAt = new Date().toISOString();
     let projectionRecoveryFailure: unknown = null;
@@ -3115,6 +3274,9 @@ export class ConversationEventService {
           attempt,
           firstFailureReason,
           requireObserved,
+          isolateTurnFailures &&
+            !projectionRecoveryFailure &&
+            !terminalReleaseFailure,
         );
         return;
       }
@@ -3179,6 +3341,7 @@ export class ConversationEventService {
     attempt: RunningTurnRecoveryAttempt,
     reasonCode: string,
     requireObserved: boolean,
+    suppressFailureError = false,
   ): Promise<void> {
     const completionApplied =
       await this.redis.completeRunningTurnRecoveryAttempt(attempt, {
@@ -3194,7 +3357,9 @@ export class ConversationEventService {
       }
       return;
     }
-    if (requireObserved) throw new RunningTurnRecoveryCycleError(reasonCode);
+    if (requireObserved && !suppressFailureError) {
+      throw new RunningTurnRecoveryCycleError(reasonCode);
+    }
   }
 
   private async releaseProvenTerminalSlots(

@@ -5841,6 +5841,106 @@ describe("ConversationEventService SSE replay privacy", () => {
     );
   });
 
+  it("closes a stale orphaned running turn only after Runner confirms it is not active", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(NOW.getTime() + 16 * 60 * 1000));
+    const fixture = processExitTerminalFixture({
+      collaborationMode: "default",
+      taskKind: "turn",
+      nativeStatus: "failed",
+    });
+    fixture.reconcile.mockRejectedValue(new AppError("RUNNER_UNAVAILABLE"));
+    fixture.interrupt.mockResolvedValue({
+      code: "TURN_INTERRUPT_NOT_ACTIVE",
+      interrupted: false,
+      status: "not_active",
+    });
+
+    await expect(
+      fixture.service.reconcileAfterProcessExit(processExitPayload()),
+    ).resolves.toEqual({ outcome: "succeeded" });
+
+    expect(fixture.interrupt).toHaveBeenCalledExactlyOnceWith(
+      CONVERSATION_ID,
+      OWNER_ID,
+      "codex-turn-1",
+    );
+    expect(fixture.tx.conversationTurn.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: TURN_ID, status: "running" },
+        data: expect.objectContaining({
+          status: "failed",
+          errorCode: "RUNNING_TURN_ORPHANED",
+        }),
+      }),
+    );
+    expect(
+      fixture.tx.conversationTurnAttempt.updateMany,
+    ).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          status: "failed",
+          errorCode: "RUNNING_TURN_ORPHANED",
+        }),
+      }),
+    );
+    expect(fixture.tx.conversationEvent.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          eventType: "conversation.status.changed",
+          payloadJson: expect.objectContaining({
+            turn_id: TURN_ID,
+            turn_status: "failed",
+            conversation_execution_status: "failed",
+          }),
+        }),
+      }),
+    );
+    expect(fixture.redis.publishConversationEvent).toHaveBeenCalledOnce();
+    expect(fixture.redis.releaseTurnSlot).toHaveBeenCalledOnce();
+  });
+
+  it("does not close a recent running turn when reconciliation is unavailable", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(NOW.getTime() + 14 * 60 * 1000));
+    const fixture = processExitTerminalFixture({
+      collaborationMode: "default",
+      taskKind: "turn",
+      nativeStatus: "failed",
+    });
+    fixture.reconcile.mockRejectedValue(new AppError("RUNNER_UNAVAILABLE"));
+
+    await expect(
+      fixture.service.reconcileAfterProcessExit(processExitPayload()),
+    ).resolves.toEqual({
+      outcome: "failed",
+      reasonCode: "RUNNING_TURN_RECOVERY_RUNNER_UNAVAILABLE",
+    });
+    expect(fixture.interrupt).not.toHaveBeenCalled();
+    expect(fixture.tx.conversationTurn.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("does not close a stale turn while Runner still reports it active", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(NOW.getTime() + 16 * 60 * 1000));
+    const fixture = processExitTerminalFixture({
+      collaborationMode: "default",
+      taskKind: "turn",
+      nativeStatus: "failed",
+    });
+    fixture.reconcile.mockRejectedValue(new AppError("RUNNER_UNAVAILABLE"));
+    fixture.interrupt.mockResolvedValue({ interrupted: true });
+
+    await expect(
+      fixture.service.reconcileAfterProcessExit(processExitPayload()),
+    ).resolves.toEqual({
+      outcome: "failed",
+      reasonCode: "RUNNING_TURN_RECOVERY_RUNNER_UNAVAILABLE",
+    });
+    expect(fixture.interrupt).toHaveBeenCalledOnce();
+    expect(fixture.tx.conversationTurn.updateMany).not.toHaveBeenCalled();
+  });
+
   it("uses one in-process recovery cycle for concurrent callers", async () => {
     let resolveIntentRecovery: (() => void) | undefined;
     const recoverStartIntents = vi.fn(
@@ -6218,6 +6318,13 @@ describe("ConversationEventService SSE replay privacy", () => {
         metadataJson: { reason_code: "CODEX_THREAD_RECOVERY_UNAVAILABLE" },
       }),
     });
+
+    await expect(service.recoverRunningTurns()).rejects.toThrow(
+      "RUNNING_TURN_RECOVERY_RUNNER_UNAVAILABLE",
+    );
+    await expect(
+      service.recoverRunningTurns({ isolateTurnFailures: true }),
+    ).resolves.toBeUndefined();
   });
 
   it("recovers durable start intents before leasing and records any intent failure in the shared attempt", async () => {
@@ -6228,9 +6335,9 @@ describe("ConversationEventService SSE replay privacy", () => {
       }),
     );
 
-    await expect(fixture.service.recoverRunningTurns()).rejects.toThrow(
-      "RUNNING_TURN_RECOVERY_START_INTENT_FAILED",
-    );
+    await expect(
+      fixture.service.recoverRunningTurns({ isolateTurnFailures: true }),
+    ).rejects.toThrow("RUNNING_TURN_RECOVERY_START_INTENT_FAILED");
 
     expect(
       fixture.conversations.recoverStartIntents.mock.invocationCallOrder[0],
@@ -6784,6 +6891,7 @@ function processExitTerminalFixture(options: {
     releaseTurnSlot: vi.fn().mockResolvedValue(undefined),
   };
   const confirmRecovery = vi.fn().mockResolvedValue({ confirmed: true });
+  const interrupt = vi.fn().mockResolvedValue({ interrupted: true });
   const titleRefresh = { schedule: vi.fn() };
   const reconcile = vi.fn().mockResolvedValue({
     thread: {
@@ -6833,7 +6941,7 @@ function processExitTerminalFixture(options: {
       environment: {},
       modelRuntime: TEST_MODEL_RUNTIME,
     }),
-    runnerForRecovery: () => ({ reconcile, confirmRecovery }),
+    runnerForRecovery: () => ({ reconcile, confirmRecovery, interrupt }),
     startPending: vi.fn().mockResolvedValue(undefined),
   };
   return {
@@ -6842,8 +6950,10 @@ function processExitTerminalFixture(options: {
     redis,
     conversations,
     confirmRecovery,
+    interrupt,
     titleRefresh,
     reconcile,
+    runningTurn,
     lifecycle,
     service: new ConversationEventService(
       prisma as never,

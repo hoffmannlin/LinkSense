@@ -87,7 +87,9 @@ export function createApiLifecycle(
         await startStage("feishu", () => resources.services.feishuRuntime.start());
         await startStage("weixin", () => resources.services.weixinRuntime.start());
         await startStage("runner-readiness", () => resources.runner.waitUntilReady());
-        await startStage("task-recovery", () => resources.services.events.recoverRunningTurns());
+        await startStage("task-recovery", () => resources.services.events.recoverRunningTurns({
+          isolateTurnFailures: true,
+        }));
         await startStage("public-knowledge", () => resources.services.publicKnowledge.start());
         await resources.app.listen({
           host: resources.host,
